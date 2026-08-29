@@ -20,13 +20,23 @@ class MangaDto(
 ) {
     fun toSManga() = SManga.create().apply {
         url = URL_PREFIX + path_word
-        title = if (convertToSc) { ChineseUtils.toSimplified(name) } else { name }
+        title = if (convertToSc) {
+            ChineseUtils.toSimplified(name)
+        } else {
+            name
+        }
         author = this@MangaDto.author.joinToString { it.name }
         thumbnail_url = cover.removeSuffix(".328x422.jpg")
     }
 
     fun toSMangaDetails(groups: ChapterGroups) = toSManga().apply {
-        description = (if (convertToSc) { ChineseUtils.toSimplified(brief) } else { brief })
+        description = (
+            if (convertToSc) {
+                ChineseUtils.toSimplified(brief)
+            } else {
+                brief
+            }
+            )
         genre = buildList(theme!!.size + 1) {
             add(region!!.display)
             theme.mapTo(this) { it.name }
@@ -55,7 +65,11 @@ class ChapterDto(
 ) {
     fun toSChapter(group: String) = SChapter.create().apply {
         url = "/comic/$comic_path_word/chapter2/$uuid"
-        name = if (group.isEmpty()) { this@ChapterDto.name } else { group + '：' + this@ChapterDto.name }
+        name = if (group.isEmpty()) {
+            this@ChapterDto.name
+        } else {
+            group + '：' + this@ChapterDto.name
+        }
         date_upload = dateFormat.parse(datetime_created)?.time ?: 0
     }
 
@@ -65,7 +79,7 @@ class ChapterDto(
 }
 
 @Serializable
-class KeywordDto(val name: String, val path_word: String) {
+class KeywordDto(val name: String, val path_word: String, val count: Int?) {
     fun toParam() = Param(ChineseUtils.toSimplified(name), path_word)
 }
 
@@ -90,6 +104,9 @@ class UrlDto(val url: String)
 class ChapterPageListWrapperDto(val chapter: ChapterPageListDto)
 
 @Serializable
+class RanksListWrapperDto(val comic: MangaDto)
+
+@Serializable
 class ListDto<T>(
     val total: Int,
     val limit: Int,
@@ -105,3 +122,9 @@ class ResultMessageDto(val code: Int, val message: String)
 
 @Serializable
 class TokenDto(val token: String)
+
+@Serializable
+class CommentDto(
+    val comment: String,
+    val user_name: String,
+)

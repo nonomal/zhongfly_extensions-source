@@ -1,6 +1,6 @@
 name: CI
 
-on: 
+on:
   workflow_dispatch:
     inputs:
       release:
@@ -9,49 +9,58 @@ on:
         default: true
         type: boolean
 
+permissions:
+  contents: write
 
-env:
-  CI_CHUNK_SIZE: 65
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
 
 jobs:
   build_individual:
     name: Build individual modules
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout main branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Set up JDK
-        uses: actions/setup-java@v4
+      - name: Set up Java
+        uses: actions/setup-java@v5
         with:
           java-version: 17
           distribution: temurin
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Prepare signing key
         run: |
           echo ${{ secrets.SIGNING_KEY }} | base64 -d > signingkey.jks
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
       - name: Build extensions
         env:
-          CI_CHUNK_NUM: 0
           ALIAS: ${{ secrets.ALIAS }}
           KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          chmod +x ./gradlew | true
+          chmod +x ./gradlew || true
           ./gradlew -p src assembleRelease
 
       - name: Upload APKs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "individual-apks"
-          path: "**/*.apk"
+          path: |
+            **/build/outputs/apk/release/*.apk
+            **/build/outputs/jar/release/*.jar
+            **/build/keiyoushi-source-info.json
           retention-days: 1
 
       - name: Clean up CI files
+        if: always()
         run: rm signingkey.jks
 
   publish_repo:
@@ -60,39 +69,45 @@ jobs:
     needs:
       - build_individual
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: Download APK artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ~/apk-artifacts
 
-      - name: Set up JDK
-        uses: actions/setup-java@v4
-        with:
-          java-version: 17
-          distribution: temurin
-
       - name: Checkout main branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          ref: main
           path: main
-
-      - name: Create repo artifacts
-        run: |
-          cd main
-          python ./.github/scripts/move-apks.py
-          INSPECTOR_LINK="$(curl -s "https://api.github.com/repos/keiyoushi/extensions-inspector/releases/latest" | jq -r '.assets[0].browser_download_url')"
-          curl -sSL "$INSPECTOR_LINK" -o ./Inspector.jar
-          java -jar ./Inspector.jar "repo/apk" "output.json" "tmp"
-          python ./.github/scripts/create-repo.py
+          persist-credentials: false
 
       - name: Checkout repo branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: repo
           path: repo
+          persist-credentials: true
 
-      - name: Deploy repo
+      - name: Publish and deploy repo
+        env:
+          DELETE: '[]'
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           cd repo
-          ../main/.github/scripts/commit-repo.sh
+          pip install protobuf
+          python -u ../main/.github/scripts/publish-repo.py "$DELETE" "$GITHUB_SHA"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
+          git status
+          if [ -n "$(git status --porcelain)" ]; then
+            git add .
+            git commit -m "Update extensions repo"
+            git push origin HEAD:repo
+            curl https://purge.jsdelivr.net/gh/zhongfly/extensions-source@repo/index.json
+            curl https://purge.jsdelivr.net/gh/zhongfly/extensions-source@repo/index.pb
+          else
+            echo "No changes to commit"
+          fi

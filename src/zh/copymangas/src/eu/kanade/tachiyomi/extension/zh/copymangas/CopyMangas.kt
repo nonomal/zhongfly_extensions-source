@@ -1,7 +1,6 @@
 package eu.kanade.tachiyomi.extension.zh.copymangas
 
 import android.content.Context
-import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
@@ -13,7 +12,6 @@ import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import com.luhuiguo.chinese.ChineseUtils
 import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
@@ -21,43 +19,42 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.online.HttpSource
-import keiyoushi.utils.getPreferences
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.decodeFromStream
+import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.network.post
+import keiyoushi.network.rateLimit
+import keiyoushi.source.KeiSource
+import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parseAs
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonElement
 import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody
 import okhttp3.Response
-import rx.Observable
-import rx.Single
-import uy.kohesive.injekt.injectLazy
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
-import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
+import kotlin.time.Duration.Companion.seconds
 
-class CopyMangas : HttpSource(), ConfigurableSource {
-    override val name = "拷贝漫画"
-    override val lang = "zh"
-    override val supportsLatest = true
-
-    private val json: Json by injectLazy()
-
-    private val preferences: SharedPreferences = getPreferences()
+@Source
+abstract class CopyMangas :
+    KeiSource(),
+    ConfigurableSource {
+    private val preferences by getPreferencesLazy()
 
     private var convertToSc = preferences.getBoolean(SC_TITLE_PREF, false)
     private var useHotmanga = preferences.getBoolean(USE_HOTMANGA_REF, false) // false = 拷贝，true = 热辣
 
-//    private var alwaysUseToken = preferences.getBoolean(ALWAYS_USE_TOKEN_PREF, false)
     private var apiUrl = getDomain(DOMAIN_PREF, DEFAULT_API_DOMAIN)
     private var webUrl = getDomain(WEB_DOMAIN_PREF, DEFAULT_WEB_DOMAIN)
-    override val baseUrl = "https://" + DEFAULT_WEB_DOMAIN
 
     private var hotmangaApiUrl = getDomain(HOTMANGA_DOMAIN_PREF, DEFAULT_HOTMANGA_API_DOMAIN)
     private var hotmangaWebUrl = getDomain(HOTMANGA_WEB_DOMAIN_PREF, DEFAULT_HOTMANGA_WEB_DOMAIN)
@@ -71,22 +68,20 @@ class CopyMangas : HttpSource(), ConfigurableSource {
         }
     }
 
-    private fun getUrl(type: String): String {
-        return when (type) {
-            "api" -> if (useHotmanga) hotmangaApiUrl else apiUrl
-            "web" -> if (useHotmanga) hotmangaWebUrl else webUrl
-            else -> throw IllegalArgumentException("Unknown URL type: $type")
-        }
+    private fun getUrl(type: String): String = when (type) {
+        "api" -> if (useHotmanga) hotmangaApiUrl else apiUrl
+        "web" -> if (useHotmanga) hotmangaWebUrl else webUrl
+        else -> throw IllegalArgumentException("Unknown URL type: $type")
     }
 
-//    private val groupRatelimitRegex = Regex("""/group/.*/chapters""")
+    override val baseUrl: String
+        get() = getUrl("web")
+
     private val chapterRatelimitRegex = Regex("""/chapter2?/""")
     private val imageQualityRegex = Regex("""(c|h)(800|1200|1500)x\.""")
 
     private val trustManager = object : X509TrustManager {
-        override fun getAcceptedIssuers(): Array<X509Certificate> {
-            return emptyArray()
-        }
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 
         override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
         }
@@ -98,30 +93,29 @@ class CopyMangas : HttpSource(), ConfigurableSource {
         init(null, arrayOf(trustManager), SecureRandom())
     }
 
-//    private val groupInterceptor = RateLimitInterceptor(
-//        null,
-//        preferences.getString(GROUP_API_RATE_PREF, "30")!!.toInt(),
-//        61,
-//        TimeUnit.SECONDS,
-//    )
-    private val chapterInterceptor = RateLimitInterceptor(
-        null,
-        preferences.getString(CHAPTER_API_RATE_PREF, "15")!!.toInt(),
-        61,
-        TimeUnit.SECONDS,
-    )
+    private fun responseInterceptor(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        if (!request.url.toString().contains(getUrl("api"))) return chain.proceed(request)
 
-    override val client: OkHttpClient = network.client.newBuilder()
-        .sslSocketFactory(sslContext.socketFactory, trustManager)
-        .addInterceptor { chain ->
-            val url = chain.request().url.toString()
-            when {
-//                url.contains(groupRatelimitRegex) -> groupInterceptor.intercept(chain)
-                url.contains(chapterRatelimitRegex) -> chapterInterceptor.intercept(chain)
-                else -> chain.proceed(chain.request())
-            }
+        val response = chain.proceed(request)
+        if (!response.isSuccessful) return response
+        if (response.header("Content-Type") != "application/json") {
+            response.close()
+            throw Exception("返回数据错误，不是json")
         }
-        .build()
+
+        val result = response.peekBody(Long.MAX_VALUE).string().parseAs<ResultMessageDto>()
+        if (result.code != 200) {
+            response.close()
+            throw Exception("返回数据错误:${result.message}")
+        }
+        return response
+    }
+
+    override fun OkHttpClient.Builder.configureClient() = sslSocketFactory(sslContext.socketFactory, trustManager)
+        .rateLimit(preferences.getString(CHAPTER_API_RATE_PREF, "15")!!.toInt(), 61.seconds) { it.toString().contains(chapterRatelimitRegex) }
+        .addInterceptor(CommentsInterceptor)
+        .addInterceptor(::responseInterceptor)
 
     private fun Headers.Builder.setUserAgent(userAgent: String) = set("User-Agent", userAgent)
     private fun Headers.Builder.setWebp(useWebp: Boolean) = set(
@@ -151,6 +145,10 @@ class CopyMangas : HttpSource(), ConfigurableSource {
         },
     )
 
+    override fun Headers.Builder.configureHeaders() = setUserAgent(
+        preferences.getString(BROWSER_USER_AGENT_PREF, DEFAULT_BROWSER_USER_AGENT)!!,
+    )
+
     private var apiHeaders = Headers.Builder()
         .setUserAgent(preferences.getString(BROWSER_USER_AGENT_PREF, DEFAULT_BROWSER_USER_AGENT)!!)
         .setWebp(preferences.getBoolean(WEBP_PREF, true))
@@ -160,10 +158,16 @@ class CopyMangas : HttpSource(), ConfigurableSource {
         .add("platform", "1")
         .build()
 
-    private fun fetchToken(username: String, password: String): Map<String, String> {
+    private val webHeaders: Headers
+        get() = headers.newBuilder()
+            .set("Referer", "$baseUrl/")
+            .set("Origin", baseUrl)
+            .build()
+
+    private suspend fun fetchToken(username: String, password: String): Map<String, String> {
         val results =
             mutableMapOf<String, String>("success" to "false", "message" to "", "token" to "")
-        if (username.isNullOrBlank() || password.isNullOrBlank()) {
+        if (username.isBlank() || password.isBlank()) {
             results["message"] = "用户名或密码为空"
             return results
         }
@@ -171,19 +175,19 @@ class CopyMangas : HttpSource(), ConfigurableSource {
             val salt = (1000..9999).random().toString()
             val passwordEncoded =
                 Base64.encodeToString("$password-$salt".toByteArray(), Base64.DEFAULT).trim()
-            val formBody: RequestBody = FormBody.Builder()
+            val formBody = FormBody.Builder()
                 .addEncoded("username", username)
                 .addEncoded("password", passwordEncoded)
                 .addEncoded("salt", salt)
                 .build()
             val headers = apiHeaders.newBuilder().setToken().build()
-            val response = client.newCall(POST("${getUrl("api")}/api/v3/login", headers, formBody)).execute()
+            val response = client.post("${getUrl("api")}/api/v3/login", headers, formBody, ensureSuccess = false)
             if (response.code != 200) {
                 results["message"] =
-                    json.decodeFromStream<ResultMessageDto>(response.body.byteStream()).message
+                    response.parseAs<ResultMessageDto>().message
             } else {
                 results["token"] =
-                    json.decodeFromStream<ResultDto<TokenDto>>(response.body.byteStream()).results.token
+                    response.parseAs<ResultDto<TokenDto>>().results.token
                 results["success"] = "true"
             }
         } catch (e: Exception) {
@@ -192,89 +196,109 @@ class CopyMangas : HttpSource(), ConfigurableSource {
         return results
     }
 
-    private fun verifyToken(token: String): Boolean {
-        if (token.isNullOrBlank()) {
+    private suspend fun verifyToken(token: String): Boolean {
+        if (token.isBlank()) {
             return false
         }
-        var result = false
         try {
             val headers = apiHeaders.newBuilder()
                 .setToken(token)
                 .build()
-            val response = client.newCall(GET("${getUrl("api")}/api/v3/member/info", headers)).execute()
-            result = (response.code == 200)
+            return client.get("${getUrl("api")}/api/v3/member/info", headers, ensureSuccess = false).use {
+                it.code == 200
+            }
         } catch (e: Exception) {
             Log.e("CopyMangas", "failed to verify token", e)
         }
-        return result
+        return false
     }
 
     init {
         MangaDto.convertToSc = preferences.getBoolean(SC_TITLE_PREF, false)
     }
 
-    override fun popularMangaRequest(page: Int): Request {
+    override suspend fun getPopularManga(page: Int): MangasPage {
         val offset = PAGE_SIZE * (page - 1)
-        return GET(
+        return getMangaList(
             "${getUrl("api")}/api/v3/comics?limit=$PAGE_SIZE&offset=$offset&free_type=1&ordering=-popular&theme=&top=",
-            apiHeaders,
         )
     }
 
-    override fun popularMangaParse(response: Response): MangasPage {
-        val page: ListDto<MangaDto> = response.parseAs()
+    private suspend fun getMangaList(url: String): MangasPage {
+        val page = client.get(url, apiHeaders).parseAs<ResultDto<ListDto<MangaDto>>>().results
         val hasNextPage = page.offset + page.limit < page.total
         return MangasPage(page.list.map { it.toSManga() }, hasNextPage)
     }
 
-    override fun latestUpdatesRequest(page: Int): Request {
+    override suspend fun getLatestUpdates(page: Int): MangasPage {
         val offset = PAGE_SIZE * (page - 1)
-        return GET(
+        return getMangaList(
             "${getUrl("api")}/api/v3/comics?limit=$PAGE_SIZE&offset=$offset&free_type=1&ordering=-datetime_updated&theme=&top=",
-            apiHeaders,
         )
     }
 
-    override fun latestUpdatesParse(response: Response) = popularMangaParse(response)
-
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val headersBuilder = apiHeaders.newBuilder()
         val offset = PAGE_SIZE * (page - 1)
         val builder = getUrl("api").toHttpUrl().newBuilder()
             .addQueryParameter("limit", "$PAGE_SIZE")
             .addQueryParameter("offset", "$offset")
+
         if (query.isNotBlank()) {
             builder.addPathSegments("api/v3/search/comic")
                 .addQueryParameter("q", query)
-            filters.filterIsInstance<SearchFilter>().firstOrNull()?.addQuery(builder)
+            filters.firstInstanceOrNull<SearchFilter>()?.addQuery(builder)
             // builder.addQueryParameter("q_type", "")
             headersBuilder.setToken(preferences.getString(if (useHotmanga) HOTMANGA_TOKEN_PREF else TOKEN_PREF, "")!!)
         } else {
-            builder.addPathSegments("api/v3/comics")
-            filters.filterIsInstance<CopyMangaFilter>().forEach {
-                if (it !is SearchFilter) {
-                    it.addQuery(builder)
+            val ranking = filters.firstInstanceOrNull<RankingGroup>()
+            if (ranking != null && (ranking.state[0] as TypeFilter).state != 0) {
+                val rankType = (ranking.state[0] as TypeFilter).state
+                if (rankType != 1) {
+                    // 排行榜
+                    builder.addPathSegments("api/v3/ranks")
+                        .addQueryParameter("type", "1")
+                    ranking.state.filterIsInstance<CopyMangaFilter>().forEach {
+                        it.addQuery(builder)
+                    }
+                } else {
+                    // 最新上架
+                    builder.addPathSegments("api/v3/update/newest")
+                }
+            } else {
+                // 分类/发现
+                builder.addPathSegments("api/v3/comics")
+                filters.filterIsInstance<CopyMangaFilter>().forEach {
+                    if (it !is SearchFilter) {
+                        it.addQuery(builder)
+                    }
                 }
             }
         }
-        return Request.Builder().url(builder.build()).headers(headersBuilder.build()).build()
-    }
 
-    override fun searchMangaParse(response: Response): MangasPage {
-        val page: ListDto<MangaDto> = response.parseAs()
+        val response = client.get(builder.build(), headersBuilder.build())
+        val page = if (response.request.url.pathSegments.last().startsWith("comic")) {
+            response.parseAs<ResultDto<ListDto<MangaDto>>>().results
+        } else {
+            response.parseAs<ResultDto<ListDto<RanksListWrapperDto>>>().results
+        }
+
+        val mangas = page.list.map {
+            if (it is RanksListWrapperDto) it.comic.toSManga() else (it as MangaDto).toSManga()
+        }
         val hasNextPage = page.offset + page.limit < page.total
-        return MangasPage(page.list.map { it.toSManga() }, hasNextPage)
+
+        return MangasPage(mangas, hasNextPage)
     }
 
-    override fun getMangaUrl(manga: SManga) = getUrl("web") + manga.url
+    override fun getMangaUrl(manga: SManga) = baseUrl + manga.url
 
-    override fun mangaDetailsRequest(manga: SManga) =
-        GET("${getUrl("api")}/api/v3/comic2/${manga.url.removePrefix(MangaDto.URL_PREFIX)}?platform=1&_update=true", apiHeaders)
+    private suspend fun getMangaDetails(mangaSlug: String): MangaWrapperDto = client.get(
+        "${getUrl("api")}/api/v3/comic2/$mangaSlug?platform=1&_update=true",
+        apiHeaders,
+    ).parseAs<ResultDto<MangaWrapperDto>>().results
 
-    override fun mangaDetailsParse(response: Response): SManga =
-        response.parseAs<MangaWrapperDto>().toSMangaDetails()
-
-    private fun ArrayList<SChapter>.fetchChapterGroup(manga: String, key: String, name: String) {
+    private suspend fun fetchChapterGroup(manga: String, key: String, name: String): List<SChapter> {
         val result = ArrayList<SChapter>(0)
         var offset = 0
         var hasNextPage = true
@@ -284,83 +308,78 @@ class CopyMangas : HttpSource(), ConfigurableSource {
             else -> name
         }
         while (hasNextPage) {
-            val response = client.newCall(
-                GET(
-                    "${getUrl("api")}/api/v3/comic/$manga/group/$key/chapters?limit=$CHAPTER_PAGE_SIZE&offset=$offset&_update=true",
-                    apiHeaders,
-                ),
-            ).execute()
-            val chapters: ListDto<ChapterDto> = response.parseAs()
+            val chapters = client.get(
+                "${getUrl("api")}/api/v3/comic/$manga/group/$key/chapters?limit=$CHAPTER_PAGE_SIZE&offset=$offset&_update=true",
+                apiHeaders,
+            ).parseAs<ResultDto<ListDto<ChapterDto>>>().results
             result.ensureCapacity(chapters.total)
             chapters.list.mapTo(result) { it.toSChapter(groupName) }
             offset += CHAPTER_PAGE_SIZE
             hasNextPage = offset < chapters.total
         }
-        addAll(result.asReversed())
+        return result.asReversed()
     }
 
-    override fun fetchChapterList(manga: SManga): Observable<List<SChapter>> =
-        Single.create<List<SChapter>> {
-            val result = ArrayList<SChapter>()
-            val response = client.newCall(mangaDetailsRequest(manga)).execute()
-            val groups = response.parseAs<MangaWrapperDto>().groups!!.values
-            val mangaSlug = manga.url.removePrefix(MangaDto.URL_PREFIX)
-            for (group in groups) {
-                result.fetchChapterGroup(mangaSlug, group.path_word, group.name)
-            }
-            it.onSuccess(result)
-        }.toObservable()
+    override suspend fun fetchMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val mangaDetails = getMangaDetails(manga.url.removePrefix(MangaDto.URL_PREFIX))
+        val chapterList = ArrayList<SChapter>()
+        val groups = mangaDetails.groups!!.values
+        val mangaSlug = manga.url.removePrefix(MangaDto.URL_PREFIX)
+        for (group in groups) {
+            chapterList += fetchChapterGroup(mangaSlug, group.path_word, group.name)
+        }
 
-    override fun chapterListRequest(manga: SManga) =
-        throw UnsupportedOperationException("Not used.")
+        return SMangaUpdate(mangaDetails.toSMangaDetails(), chapterList)
+    }
 
-    override fun chapterListParse(response: Response) =
-        throw UnsupportedOperationException("Not used.")
+    override fun getChapterUrl(chapter: SChapter) = baseUrl + chapter.url.replace("/chapter2/", "/chapter/")
 
-    override fun getChapterUrl(chapter: SChapter) = getUrl("web") + chapter.url.replace("/chapter2/", "/chapter/")
-
-    // 新版 API 中间是 /chapter2/ 并且返回值需要排序
-    override fun pageListRequest(chapter: SChapter): Request {
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
         val url = if (useHotmanga) {
             "$hotmangaApiUrl/api/v3${chapter.url.replace("/chapter2/", "/chapter/")}"
         } else {
             "$apiUrl/api/v3${chapter.url}"
         }
-        return GET("$url?platform=1&_update=true", apiHeaders)
-    }
-
-    override fun pageListParse(response: Response): List<Page> {
-        val result: ChapterPageListWrapperDto = response.parseAs()
+        val chapterId = url.toHttpUrl().pathSegments.last()
+        val result = client.get("$url?platform=1&_update=true", apiHeaders)
+            .parseAs<ResultDto<ChapterPageListWrapperDto>>().results
+        val images = result.chapter.contents
         val orders = result.chapter.words
-        if (orders.isNullOrEmpty()) {
-            // 如果没有words，则直接返回按索引排序的图片列表
-            return result.chapter.contents.mapIndexed { i, it -> Page(i, imageUrl = it.url) }
+        val pageList = if (orders.isNullOrEmpty()) {
+            images.mapIndexedTo(ArrayList(images.size + 1)) { i, it -> Page(i, imageUrl = it.url) }
+        } else {
+            images.withIndex().sortedBy { orders[it.index] }.map { it.value }.mapIndexedTo(ArrayList(images.size + 1)) { i, it ->
+                Page(i, imageUrl = it.url)
+            }
         }
-        val pageList = result.chapter.contents.withIndex()
-            .sortedBy { orders[it.index] }.map { it.value }
-        return pageList.mapIndexed { i, it ->
-            Page(i, imageUrl = it.url)
+        if (preferences.getBoolean(COMMENTS_PREF, false)) {
+            pageList.add(
+                Page(
+                    pageList.size,
+                    url = COMMENTS_FLAG,
+                    imageUrl = chapterCommentsUrl(chapterId),
+                ),
+            )
         }
+        return pageList
     }
-
-    override fun imageUrlParse(response: Response) =
-        throw UnsupportedOperationException("Not used.")
 
     private var imageQuality = preferences.getString(QUALITY_PREF, QUALITY[0])
     override fun imageRequest(page: Page): Request {
         var imageUrl = page.imageUrl!!
+        if (page.url == COMMENTS_FLAG) {
+            return GET(imageUrl, apiHeaders).newBuilder().tag(String::class, COMMENTS_FLAG).build()
+        }
         imageUrl = imageQualityRegex.replace(imageUrl, "c${imageQuality}x.")
-        return GET(imageUrl, headers)
+        return GET(imageUrl, webHeaders)
     }
 
-    private inline fun <reified T> Response.parseAs(): T = use {
-        if (header("Content-Type") != "application/json") {
-            throw Exception("返回数据错误，不是json")
-        } else if (code != 200) {
-            throw Exception(json.decodeFromStream<ResultMessageDto>(body.byteStream()).message)
-        }
-        json.decodeFromStream<ResultDto<T>>(body.byteStream()).results
-    }
+    private fun chapterCommentsUrl(chapterId: String) = "$apiUrl/api/v3/roasts?chapter_id=$chapterId&limit=30&offset=0&_update=true"
 
     private inline fun showToast(
         context: Context,
@@ -376,48 +395,38 @@ class CopyMangas : HttpSource(), ConfigurableSource {
         }
     }
 
-    private var genres: Array<Param> = emptyArray()
-    private var isFetchingGenres = false
+    override val supportsFilterFetching = true
 
-    override fun getFilterList(): FilterList {
-        val genreFilter = if (genres.isEmpty()) {
-            fetchGenres()
-            Filter.Header("点击“重置”尝试刷新题材分类")
-        } else {
-            GenreFilter(genres)
-        }
-        return FilterList(
-            SearchFilter(),
-            Filter.Separator(),
-            Filter.Header("分类（搜索文本时无效）"),
-            genreFilter,
-            TopFilter(),
-            SortFilter(),
-        )
-    }
+    override suspend fun fetchFilterData(): JsonElement = client.get(
+        "${getUrl("api")}/api/v3/theme/comic/count?limit=500&offset=0&free_type=1",
+        apiHeaders,
+    ).parseAs()
 
-    private fun fetchGenres() {
-        if (genres.isNotEmpty() || isFetchingGenres) {
-            return
-        }
-        isFetchingGenres = true
-        thread {
-            try {
-                val response = client.newCall(
-                    GET(
-                        "${getUrl("api")}/api/v3/theme/comic/count?limit=500&offset=0&free_type=1",
-                        apiHeaders,
-                    ),
-                ).execute()
-                val list = response.parseAs<ListDto<KeywordDto>>().list.sortedBy { it.name }
-                val result = ArrayList<Param>(list.size + 1).apply { add(Param("全部", "")) }
-                genres = list.mapTo(result) { it.toParam() }.toTypedArray()
-            } catch (e: Exception) {
-                Log.e("CopyManga", "failed to fetch genres", e)
-            } finally {
-                isFetchingGenres = false
+    override fun getFilterList(data: JsonElement?): FilterList {
+        val genreFilter = data
+            ?.parseAs<ResultDto<ListDto<KeywordDto>>>()
+            ?.results
+            ?.list
+            ?.filter { it.count != null && it.count != 0 }
+            ?.sortedBy { it.name }
+            ?.let { genres ->
+                val params = ArrayList<Param>(genres.size + 1).apply { add(Param("全部", "")) }
+                GenreFilter(genres.mapTo(params) { it.toParam() }.toTypedArray())
             }
-        }
+            ?: Filter.Header("点击“重置”尝试刷新题材分类")
+
+        return FilterList(
+            buildList<Filter<*>> {
+                add(SearchFilter())
+                add(Filter.Separator())
+                add(RankingGroup())
+                add(Filter.Separator())
+                add(Filter.Header("分类（搜索文本时无效）"))
+                add(genreFilter)
+                add(TopFilter())
+                add(SortFilter())
+            },
+        )
     }
 
     var fetchTokenState =
@@ -443,10 +452,14 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                     domain = defaultDomain
                 }
                 preferences.edit().putString(ref, domain).commit()
-                apiUrl = "https://$domain"
+                if (useHotmanga) {
+                    hotmangaApiUrl = "https://$domain"
+                } else {
+                    apiUrl = "https://$domain"
+                }
                 true
             }
-        }.let { screen.addPreference(it) }
+        }.let(screen::addPreference)
 
         EditTextPreference(screen.context).apply {
             key = if (useHotmanga) HOTMANGA_WEB_DOMAIN_PREF else WEB_DOMAIN_PREF
@@ -466,10 +479,14 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                     domain = defaultDomain
                 }
                 preferences.edit().putString(ref, domain).commit()
-                webUrl = "https://$domain"
+                if (useHotmanga) {
+                    hotmangaWebUrl = "https://$domain"
+                } else {
+                    webUrl = "https://$domain"
+                }
                 true
             }
-        }.let { screen.addPreference(it) }
+        }.let(screen::addPreference)
 
         SwitchPreferenceCompat(screen.context).apply {
             key = USE_HOTMANGA_REF
@@ -481,7 +498,7 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                 preferences.edit().putBoolean(USE_HOTMANGA_REF, useHotmanga).apply()
                 true
             }
-        }.let { screen.addPreference(it) }
+        }.let(screen::addPreference)
 
         SwitchPreferenceCompat(screen.context).apply {
             key = OVERSEAS_CDN_PREF
@@ -494,7 +511,7 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                 apiHeaders = apiHeaders.newBuilder().setRegion(useOverseasCdn).build()
                 true
             }
-        }.let { screen.addPreference(it) }
+        }.let(screen::addPreference)
 
         ListPreference(screen.context).apply {
             key = QUALITY_PREF
@@ -508,7 +525,7 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                 preferences.edit().putString(QUALITY_PREF, imageQuality).apply()
                 true
             }
-        }.let { screen.addPreference(it) }
+        }.let(screen::addPreference)
 
         SwitchPreferenceCompat(screen.context).apply {
             key = WEBP_PREF
@@ -521,22 +538,7 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                 apiHeaders = apiHeaders.newBuilder().setWebp(useWebp).build()
                 true
             }
-        }.let { screen.addPreference(it) }
-
-//        ListPreference(screen.context).apply {
-//            key = GROUP_API_RATE_PREF
-//            title = "章节目录请求频率限制"
-//            summary =
-//                "此值影响向章节目录api时发起连接请求的数量。需要重启软件以生效。\n当前值：每分钟 %s 个请求"
-//            entries = RATE_ARRAY
-//            entryValues = RATE_ARRAY
-//            setDefaultValue("15")
-//            setOnPreferenceChangeListener { _, newValue ->
-//                val rateLimit = newValue as String
-//                preferences.edit().putString(GROUP_API_RATE_PREF, rateLimit).apply()
-//                true
-//            }
-//        }.let { screen.addPreference(it) }
+        }.let(screen::addPreference)
 
         ListPreference(screen.context).apply {
             key = CHAPTER_API_RATE_PREF
@@ -551,7 +553,7 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                 preferences.edit().putString(CHAPTER_API_RATE_PREF, rateLimit).apply()
                 true
             }
-        }.let { screen.addPreference(it) }
+        }.let(screen::addPreference)
 
         SwitchPreferenceCompat(screen.context).apply {
             key = SC_TITLE_PREF
@@ -564,27 +566,14 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                 MangaDto.convertToSc = convertToSc
                 true
             }
-        }.let { screen.addPreference(it) }
+        }.let(screen::addPreference)
 
-//        SwitchPreferenceCompat(screen.context).apply {
-//            key = ALWAYS_USE_TOKEN_PREF
-//            title = "始终使用Token"
-//            summary =
-//                "如果启用，将始终使用Token来请求api，有可能由于频繁的请求api而被封号；如果禁用，则只在搜索时使用Token"
-//            setDefaultValue(false)
-//            setOnPreferenceChangeListener { _, newValue ->
-//                alwaysUseToken = newValue as Boolean
-//                preferences.edit().putBoolean(ALWAYS_USE_TOKEN_PREF, alwaysUseToken).apply()
-//                apiHeaders = apiHeaders.newBuilder().setToken(
-//                    if (alwaysUseToken) {
-//                        preferences.getString(TOKEN_PREF, "")!!
-//                    } else {
-//                        ""
-//                    },
-//                ).build()
-//                true
-//            }
-//        }.let { screen.addPreference(it) }
+        SwitchPreferenceCompat(screen.context).apply {
+            key = COMMENTS_PREF
+            title = "章末吐槽页"
+            summary = "修改后，已加载的章节需要清除章节缓存才能生效。"
+            setDefaultValue(false)
+        }.let(screen::addPreference)
 
         EditTextPreference(screen.context).apply {
             key = if (useHotmanga) HOTMANGA_USERNAME_PREF else USERNAME_PREF
@@ -623,7 +612,7 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                 preferences.edit().putString(tokenRef, token).apply()
                 true
             }
-        }.let { screen.addPreference(it) }
+        }.let(screen::addPreference)
 
         SwitchPreferenceCompat(screen.context).apply {
             key = "update_token"
@@ -660,7 +649,7 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                 }
                 val username = preferences.getString(usernameRef, "")!!
                 val password = preferences.getString(passwordRef, "")!!
-                if (username.isNullOrBlank() || password.isNullOrBlank()) {
+                if (username.isBlank() || password.isBlank()) {
                     Toast.makeText(
                         screen.context,
                         "请在扩展设置界面输入用户名和密码",
@@ -671,29 +660,31 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                 Toast.makeText(screen.context, "开始尝试登录以更新Token", Toast.LENGTH_SHORT).show()
                 fetchTokenState = 1
                 thread {
-                    try {
-                        if (!verifyToken(preferences.getString(tokenRef, "")!!)) {
-                            val results = fetchToken(username, password)
-                            if (results["success"] != "false") {
-                                preferences.edit().putString(tokenRef, results["token"]!!).apply()
-                                showToast(screen.context, "Token已经成功更新，返回重进刷新")
+                    runBlocking {
+                        try {
+                            if (!verifyToken(preferences.getString(tokenRef, "")!!)) {
+                                val results = fetchToken(username, password)
+                                if (results["success"] != "false") {
+                                    preferences.edit().putString(tokenRef, results["token"]!!).apply()
+                                    showToast(screen.context, "Token已经成功更新，返回重进刷新")
+                                } else {
+                                    showToast(screen.context, "Token获取失败，${results["message"]}")
+                                    fetchTokenState = -1
+                                }
+                                fetchTokenState = 2
                             } else {
-                                showToast(screen.context, "Token获取失败，${results["message"]}")
-                                fetchTokenState = -1
+                                showToast(screen.context, "Token仍有效，不需要更新")
+                                fetchTokenState = 3
                             }
-                            fetchTokenState = 2
-                        } else {
-                            showToast(screen.context, "Token仍有效，不需要更新")
-                            fetchTokenState = 3
+                        } catch (e: Throwable) {
+                            fetchTokenState = 0
+                            Log.e("CopyMangas", "failed to fetch token", e)
                         }
-                    } catch (e: Throwable) {
-                        fetchTokenState = 0
-                        Log.e("CopyMangas", "failed to fetch token", e)
                     }
                 }
                 false
             }
-        }.let { screen.addPreference(it) }
+        }.let(screen::addPreference)
 
         EditTextPreference(screen.context).apply {
             key = BROWSER_USER_AGENT_PREF
@@ -706,7 +697,7 @@ class CopyMangas : HttpSource(), ConfigurableSource {
                 apiHeaders = apiHeaders.newBuilder().setUserAgent(userAgent).build()
                 true
             }
-        }.let { screen.addPreference(it) }
+        }.let(screen::addPreference)
     }
 
     companion object {
@@ -718,11 +709,10 @@ class CopyMangas : HttpSource(), ConfigurableSource {
         private const val QUALITY_PREF = "imageQualityZ"
         private const val SC_TITLE_PREF = "showSCTitleZ"
         private const val WEBP_PREF = "useWebpZ"
+        private const val COMMENTS_PREF = "comments"
 
-//        private const val GROUP_API_RATE_PREF = "groupApiRateZ"
         private const val CHAPTER_API_RATE_PREF = "chapterApiRateZ"
 
-//        private const val ALWAYS_USE_TOKEN_PREF = "alwaysUseTokenZ"
         private const val USERNAME_PREF = "usernameZ"
         private const val HOTMANGA_USERNAME_PREF = "hotmangaUsernameZ"
         private const val PASSWORD_PREF = "passwordZ"
@@ -734,10 +724,10 @@ class CopyMangas : HttpSource(), ConfigurableSource {
 //        private const val VERSION_PREF = "versionZ"
         private const val BROWSER_USER_AGENT_PREF = "browserUserAgent"
 
-        private const val DEFAULT_API_DOMAIN = "api.2025copy.com"
-        private const val DEFAULT_WEB_DOMAIN = "www.2025copy.com"
-        private const val DEFAULT_HOTMANGA_API_DOMAIN = "mapi.hotmangasd.com"
-        private const val DEFAULT_HOTMANGA_WEB_DOMAIN = "www.relamanhua.org"
+        private const val DEFAULT_API_DOMAIN = "api.copy4000.com"
+        private const val DEFAULT_WEB_DOMAIN = "www.copy4000.com"
+        private const val DEFAULT_HOTMANGA_API_DOMAIN = "mapi.hotmangasf.com"
+        private const val DEFAULT_HOTMANGA_WEB_DOMAIN = "www.manga2026.xyz"
 
         private val QUALITY = arrayOf("800", "1200", "1500")
         private val RATE_ARRAY = (5..60 step 5).map { i -> i.toString() }.toTypedArray()
@@ -748,5 +738,7 @@ class CopyMangas : HttpSource(), ConfigurableSource {
 
         private const val PAGE_SIZE = 20
         private const val CHAPTER_PAGE_SIZE = 100
+
+        const val COMMENTS_FLAG = "COMMENTS"
     }
 }
